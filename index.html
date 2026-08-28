@@ -10,6 +10,57 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-database-compat.js"></script>
+<script>
+  /* ============================================================
+     Firebase connection + shared-storage shim.
+     Everything below this line runs BEFORE the rest of the page's
+     scripts, so window.storage already exists by the time any tool
+     (Urea, WS-RT Stock, Pending, Merged, or the login gate) uses it.
+     This shim gives every existing window.storage.get/set/list/delete
+     call a REAL shared backend (Firebase Realtime Database) instead of
+     Claude-artifact-only storage, so data now genuinely syncs live
+     across every signed-in team member, on any hosting (Netlify, etc).
+     ============================================================ */
+  const firebaseConfig = {
+    apiKey: "AIzaSyAuGlkJ94ddhoubDKx7vmMXfG-f72E6Erc",
+    authDomain: "epos-sales-monitor-portal.firebaseapp.com",
+    databaseURL: "https://epos-sales-monitor-portal-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "epos-sales-monitor-portal",
+    storageBucket: "epos-sales-monitor-portal.firebasestorage.app",
+    messagingSenderId: "20143698344",
+    appId: "1:20143698344:web:b71e62af361e701e6bed9d"
+  };
+  firebase.initializeApp(firebaseConfig);
+  window.fbAuth = firebase.auth();
+  const fbDb = firebase.database();
+
+  window.storage = {
+    async get(key, shared){
+      const snap = await fbDb.ref('data/' + key).get();
+      if (snap.exists()) return { key, value: snap.val(), shared: !!shared };
+      return null;
+    },
+    async set(key, value, shared){
+      await fbDb.ref('data/' + key).set(value);
+      return { key, value, shared: !!shared };
+    },
+    async delete(key, shared){
+      await fbDb.ref('data/' + key).remove();
+      return { key, deleted: true, shared: !!shared };
+    },
+    async list(prefix, shared){
+      const ref = fbDb.ref('data');
+      const query = prefix ? ref.orderByKey().startAt(prefix).endAt(prefix + '\uf8ff') : ref;
+      const snap = await query.get();
+      const keys = [];
+      if (snap.exists()) snap.forEach(function(child){ keys.push(child.key); });
+      return { keys, prefix, shared: !!shared };
+    }
+  };
+</script>
 <style>
   :root{
     --ink:#182620; --ink-soft:#57614F; --paper:#F1F1EA; --panel:#FFFFFF;
@@ -122,8 +173,7 @@
 
     <div class="sidebar-footer">
       Everyone who opens this same link shares one live dataset per portal.
-      <button class="footer-btn" id="changePinBtn" type="button">Change PIN</button>
-      <button class="footer-btn" id="lockNowBtn" type="button">Lock this device</button>
+      <button class="footer-btn" id="lockNowBtn" type="button">Sign out</button>
     </div>
   </nav>
 
@@ -392,19 +442,13 @@
     gateEl.classList.remove('hidden');
   }
 
-  async function initGate(){
+  function initGate(){
     document.body.classList.add('locked');
-    const raw = await gateGet('config');
-    const config = raw ? JSON.parse(raw) : null;
-    if(!config){
-      gateEl.classList.remove('hidden');
-      renderSetupForm();
-    }else if(isUnlockedLocally()){
-      unlockApp();
-    }else{
-      gateEl.classList.remove('hidden');
-      renderLoginForm();
-    }
+    gateEl.classList.remove('hidden');
+    window.fbAuth.onAuthStateChanged(function(user){
+      if(user){ unlockApp(); }
+      else{ lockApp(); renderLoginForm(); }
+    });
   }
 
   function renderSetupForm(){
@@ -451,26 +495,27 @@
   function renderLoginForm(){
     gateEl.innerHTML =
       '<div class="pin-card">' +
-        '<h2>Enter PIN<\/h2>' +
-        '<p>This portal is protected. Ask your manager or teammate for the PIN.</p>' +
-        '<input type="password" inputmode="numeric" id="pinLoginInput" placeholder="PIN" maxlength="8">' +
-        '<button id="pinLoginBtn" class="btn-primary">Unlock</button>' +
-        '<div id="pinLoginMsg"></div>' +
-        '<a href="#" id="pinForgotLink">Forgot PIN?</a>' +
+        '<h2>Sign in<\/h2>' +
+        '<p>This portal is protected. Use the shared team login \u2014 ask your manager if you don\'t have it.</p>' +
+        '<input type="email" id="loginEmail" placeholder="Email" autocomplete="username" style="margin-bottom:10px;">' +
+        '<input type="password" id="loginPassword" placeholder="Password" autocomplete="current-password">' +
+        '<button id="loginBtn" class="btn-primary">Sign in</button>' +
+        '<div id="loginMsg"></div>' +
       '</div>';
     const submit = async ()=>{
-      const val = document.getElementById('pinLoginInput').value.trim();
-      const msg = document.getElementById('pinLoginMsg');
-      const raw = await gateGet('config');
-      const config = raw ? JSON.parse(raw) : null;
-      if(!config){ renderSetupForm(); return; }
-      const hash = await sha256Hex('pin::'+val);
-      if(hash===config.pinHash){ setUnlockedLocally(true); unlockApp(); }
-      else{ msg.textContent='Incorrect PIN.'; }
+      const email = document.getElementById('loginEmail').value.trim();
+      const pw = document.getElementById('loginPassword').value;
+      const msg = document.getElementById('loginMsg');
+      msg.textContent = 'Signing in\u2026';
+      try{
+        await window.fbAuth.signInWithEmailAndPassword(email, pw);
+      }catch(e){
+        msg.textContent = 'Sign in failed \u2014 ' + (e && e.message ? e.message : 'check email and password.');
+      }
     };
-    document.getElementById('pinLoginBtn').addEventListener('click', submit);
-    document.getElementById('pinLoginInput').addEventListener('keydown', e=>{ if(e.key==='Enter') submit(); });
-    document.getElementById('pinForgotLink').addEventListener('click', e=>{ e.preventDefault(); renderRecoveryForm(); });
+    document.getElementById('loginBtn').addEventListener('click', submit);
+    document.getElementById('loginPassword').addEventListener('keydown', e=>{ if(e.key==='Enter') submit(); });
+    document.getElementById('loginEmail').addEventListener('keydown', e=>{ if(e.key==='Enter') submit(); });
   }
 
   function renderRecoveryForm(){
@@ -544,12 +589,9 @@
   }
 
   function lockNow(){
-    setUnlockedLocally(false);
-    lockApp();
-    renderLoginForm();
+    window.fbAuth.signOut();
   }
 
-  document.getElementById('changePinBtn').addEventListener('click', changePinFlow);
   document.getElementById('lockNowBtn').addEventListener('click', lockNow);
 
   /* ============================================================
